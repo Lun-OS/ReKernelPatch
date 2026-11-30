@@ -73,31 +73,11 @@ static inline unsigned long *get_current_stack()
     return get_stack(current);
 }
 
-/*
- * task_ext is no longer stored in the task's kernel stack: writing it there
- * (task->stack+8) corrupts a later task's ->stack on this kernel. It lives in
- * a per-task slot table instead, looked up by the task pointer.
- */
-struct task_ext *kf_get_task_ext(const struct task_struct *task);
-struct task_ext *kf_task_ext_ensure(struct task_struct *task);
-
-static inline struct task_ext *get_task_ext(const struct task_struct *task)
-{
-    return kf_get_task_ext(task);
-}
-
-static inline struct task_ext *get_current_task_ext()
-{
-    return get_task_ext(current);
-}
-
 static inline struct thread_info *get_task_thread_info(const struct task_struct *task)
 {
     if (thread_info_in_task) return (struct thread_info *)task;
     return (struct thread_info *)get_stack(task);
 }
-
-#define current_ext get_current_task_ext()
 
 static inline const struct task_struct *override_current(struct task_struct *task)
 {

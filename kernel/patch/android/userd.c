@@ -15,9 +15,9 @@
 #include <linux/uaccess.h>
 #include <linux/string.h>
 #include <linux/slab.h>
-#include <taskob.h>
 #include <predata.h>
 #include <accctl.h>
+#include <selinux_decision.h>
 #include <asm/current.h>
 #include <linux/printk.h>
 #include <linux/fs.h>
@@ -50,7 +50,6 @@
 #define DEV_LOG_DIR "/dev/user_init_log/"
 #define AP_BIN_DIR AP_DIR "bin/"
 #define AP_LOG_DIR AP_DIR "log/"
-#define MAGISK_SCTX "u:r:magisk:s0"
 #define APD_PATH "/data/adb/apd"
 #define AP_PACKAGE_CONFIG_PATH "/data/adb/ap/package_config"
 #define ANDROID_PACKAGES_LIST_PATH "/data/system/packages.list"
@@ -119,16 +118,16 @@ static const char user_rc_data[] = { //
     "on late-init\n"
     "    exec -- " SUPERCMD " %s event late-init before\n"
     "on post-fs-data\n"
-    "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " exec " APD_PATH " -s %s post-fs-data\n"
+    "    exec -- " SUPERCMD " su exec " APD_PATH " -s %s post-fs-data\n"
     "on nonencrypted\n"
-    "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " exec " APD_PATH " -s %s services\n"
+    "    exec -- " SUPERCMD " su exec " APD_PATH " -s %s services\n"
     "on property:vold.decrypt=trigger_restart_framework\n"
-    "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " exec " APD_PATH " -s %s services\n"
+    "    exec -- " SUPERCMD " su exec " APD_PATH " -s %s services\n"
     "on property:sys.boot_completed=1\n"
-    "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " exec " APD_PATH " -s %s boot-completed\n"
+    "    exec -- " SUPERCMD " su exec " APD_PATH " -s %s boot-completed\n"
     "    exec -- " SUPERCMD " su event boot-completed\n"
     "    rm " REPLACE_RC_FILE "\n"
-    "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " -c \"mv -f " DEV_LOG_DIR " " AP_LOG_DIR "\"\n"
+    "    exec -- " SUPERCMD " su -c \"mv -f " DEV_LOG_DIR " " AP_LOG_DIR "\"\n"
     ""
 };
 
@@ -172,7 +171,7 @@ static int expand_rc_template(char *dst, size_t dst_size, const char *template, 
 
 static const void *kernel_read_file(const char *path, loff_t *len)
 {
-    set_priv_sel_allow(current, true);
+    const struct cred *saved = selinux_decision_su_cred_enter();
     void *data = 0;
 
     struct file *filp = filp_open(path, O_RDONLY, 0);
@@ -193,7 +192,7 @@ static const void *kernel_read_file(const char *path, loff_t *len)
     filp_close(filp, 0);
 
 out:
-    set_priv_sel_allow(current, false);
+    selinux_decision_su_cred_leave(saved);
     return data;
 }
 
@@ -373,11 +372,11 @@ static int apk_matches_trusted_signature(const char *path, const uint8_t *expect
 
     if (!path || !path[0]) return 0;
 
-    set_priv_sel_allow(current, true);
+    const struct cred *saved = selinux_decision_su_cred_enter();
     fp = filp_open(path, O_RDONLY | O_NOFOLLOW, 0);
     if (!fp || IS_ERR(fp)) {
         log_boot("trusted manager apk open failed: %s rc=%ld\n", path, PTR_ERR(fp));
-        set_priv_sel_allow(current, false);
+        selinux_decision_su_cred_leave(saved);
         return 0;
     }
 
@@ -526,7 +525,7 @@ static int apk_matches_trusted_signature(const char *path, const uint8_t *expect
 
 out:
     filp_close(fp, 0);
-    set_priv_sel_allow(current, false);
+    selinux_decision_su_cred_leave(saved);
     return rc;
 }
 
@@ -904,6 +903,7 @@ static int find_trusted_manager_apk_path(char *apk_path,
     struct apk_inner_ctx *flat = NULL;
     struct file *app_dir;
     struct file *inner_dir;
+    const struct cred *saved = NULL;
     int rc = -ENOENT;
 
     char *pkg_buf = NULL;
@@ -952,13 +952,13 @@ static int find_trusted_manager_apk_path(char *apk_path,
         if (!outer_int->names) { rc = -ENOMEM; goto out_free; }
     }
 
-    set_priv_sel_allow(current, true);
+    saved = selinux_decision_su_cred_enter();
 
     app_dir = filp_open("/data/app/", O_RDONLY | O_NOFOLLOW, 0);
 
     if (IS_ERR(app_dir)) {
         log_boot("open /data/app failed rc=%ld\n", PTR_ERR(app_dir));
-        set_priv_sel_allow(current, false);
+        selinux_decision_su_cred_leave(saved);
         rc = -ENOENT;
         goto out_free;
     }
@@ -1056,7 +1056,7 @@ static int find_trusted_manager_apk_path(char *apk_path,
 
 out:
     filp_close(app_dir, 0);
-    set_priv_sel_allow(current, false);
+    selinux_decision_su_cred_leave(saved);
 out_free:
     if (flat) vfree(flat);
     if (outer) {
@@ -1479,6 +1479,7 @@ int load_ap_kpm_modules(void)
 {
     struct file *dir;
     char *names;
+    const struct cred *saved;
     int count = 0, loaded = 0, skipped = 0;
     int rc;
 
@@ -1487,11 +1488,11 @@ int load_ap_kpm_modules(void)
     if (!names) return -ENOMEM;
     memset(names, 0, (size_t)AP_KPM_MAX_MODULES * AP_KPM_NAME_LEN);
 
-    set_priv_sel_allow(current, true);
+    saved = selinux_decision_su_cred_enter();
     dir = filp_open(AP_KPM_DIR, O_RDONLY | O_NOFOLLOW, 0);
     if (!dir || IS_ERR(dir)) {
         rc = dir ? PTR_ERR(dir) : -ENOENT;
-        set_priv_sel_allow(current, false);
+        selinux_decision_su_cred_leave(saved);
         kvfree(names);
         if (rc != -ENOENT) log_boot("open AP KPM directory failed: %d\n", rc);
         return rc == -ENOENT ? 0 : rc;
@@ -1511,7 +1512,7 @@ int load_ap_kpm_modules(void)
         count = ctx.count;
     }
     filp_close(dir, 0);
-    set_priv_sel_allow(current, false);
+    selinux_decision_su_cred_leave(saved);
 
     for (int i = 0; i < count; i++) {
         char *id = names + i * AP_KPM_NAME_LEN;
@@ -1525,16 +1526,16 @@ int load_ap_kpm_modules(void)
             skipped++;
             continue;
         }
-        set_priv_sel_allow(current, true);
+        saved = selinux_decision_su_cred_enter();
         marker = filp_open(disable, O_RDONLY | O_NOFOLLOW, 0);
         if (marker && !IS_ERR(marker)) {
             filp_close(marker, 0);
-            set_priv_sel_allow(current, false);
+            selinux_decision_su_cred_leave(saved);
             log_boot("skip disabled AP KPM: %s\n", id);
             skipped++;
             continue;
         }
-        set_priv_sel_allow(current, false);
+        selinux_decision_su_cred_leave(saved);
 
         rc = load_module_path_event(path, 0, EXTRA_EVENT_POST_FS_DATA, 0);
         log_boot("load AP KPM: %s, event: %s, rc: %d\n", path, EXTRA_EVENT_POST_FS_DATA, rc);

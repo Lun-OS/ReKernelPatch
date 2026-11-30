@@ -23,7 +23,6 @@
 #include <linux/string.h>
 #include <linux/err.h>
 #include <uapi/asm-generic/errno.h>
-#include <taskob.h>
 #include <linux/kernel.h>
 #include <linux/rculist.h>
 #include <linux/slab.h>
@@ -551,7 +550,7 @@ int su_compat_init()
 #ifdef ANDROID
     // default shell
     if (!all_allow_sctx[0]) {
-        strcpy(all_allow_sctx, ALL_ALLOW_SCONTEXT_MAGISK);
+        strcpy(all_allow_sctx, "u:r:su:s0");
     }
     su_add_allow_uid(2000, 0, all_allow_sctx);
     su_add_allow_uid(0, 0, all_allow_sctx);

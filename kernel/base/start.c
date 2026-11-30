@@ -154,7 +154,9 @@ int kallsyms_on_each_match_symbol(int (*fn)(void *, unsigned long), const char *
         return kernel_kallsyms_on_each_match_symbol(fn, name, data);
     }
     if (unlikely(!kallsyms_on_each_symbol)) return 0;
-    if (kver <= VERSION(6, 1, 0)) {
+    /* 6.1-6.3: callback is (data, name, struct module *, addr); the 3-param
+     * form starts with 6.4.  A sublevel >= 1 makes "<= 6.1.0" false. */
+    if (kver < VERSION(6, 4, 0)) {
         return kallsyms_on_each_symbol(kallsyms_on_each_match_symbol_cb, &ctx);
     }
     kallsyms_on_each_symbol_nomod_t kallsyms_on_each_symbol_nomod =
@@ -221,7 +223,9 @@ unsigned long kallsyms_lookup_name_by_suffix(const char *name){
     lookup.base = name;
     lookup.addr = 0;
 
-    if (kver <= VERSION(6, 1, 0)) {
+    /* 6.1-6.3: callback is (data, name, struct module *, addr); the 3-param
+     * form starts with 6.4.  A sublevel >= 1 makes "<= 6.1.0" false. */
+    if (kver < VERSION(6, 4, 0)) {
         kallsyms_on_each_symbol(lookup_suffix_cb, &lookup);
     } else {
         typedef int (*kallsyms_on_each_symbol_nomod_t)(int (*fn)(void *, const char *, unsigned long), void *data);

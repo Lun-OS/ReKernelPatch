@@ -66,7 +66,6 @@ int set_all_allow_sctx(const char *sctx)
         all_allow_sctx[0] = 0;
         all_allow_sid = SECSID_NULL;
         dsb(ish);
-        logkfd("clear all allow sconetxt\n");
         return 0;
     }
 
@@ -75,7 +74,6 @@ int set_all_allow_sctx(const char *sctx)
         strncpy(all_allow_sctx, sctx, sizeof(all_allow_sctx) - 1);
         all_allow_sctx[sizeof(all_allow_sctx) - 1] = '\0';
         dsb(ish);
-        logkfd("set all allow sconetxt: %s, sid: %d\n", all_allow_sctx, all_allow_sid);
     }
     return rc;
 }
