@@ -1096,32 +1096,166 @@ static int kp_stamp_rules(void *pdb)
     return 0;
 }
 
-/* Inbound half: domain -> component domain for the six classes the decision
- * plane flips, so the copy agrees with what the plane grants. Class names are
- * passed as literals: kpimg carries no relocation table, so a static pointer
- * array would still hold link-time addresses after loading. */
-static void kp_stamp_one_class(void *pdb, u32 dom, u32 comp_type, const char *cls)
-{
-    u32 cv = 0;
+/* Inbound half: the rules KernelSU writes for its own domain. Permission bits
+ * are resolved from the copy's own class tables (perm_datum->value is bit + 1),
+ * so the result follows whatever classmap the policy was built with. Names are
+ * passed as literals and collected on the stack: kpimg carries no relocation
+ * table, so a static pointer array would still hold link-time addresses after
+ * loading. The constants are the fallback for a class the copy cannot parse.
+ * All of this runs at snapshot/absorb time, never on a denial. */
+#define KP_P_READ      (1u << 1)
+#define KP_P_WRITE     (1u << 2)
+#define KP_P_SIGKILL   (1u << 3)
+#define KP_P_GETATTR   (1u << 4)
+#define KP_P_GETOPT    (1u << 15)
+#define KP_P_OPEN      (1u << 18)
+#define KP_P_CONNECTTO (1u << 21)
+#define KP_P_SIGCHLD   (1u << 2)
+#define KP_P_GETPGID   (1u << 11)
+#define KP_P_FD_USE    (1u << 0)
+#define KP_P_EXECUTE   (1u << 14)
+#define KP_P_MAP       (1u << 10)
 
-    if (!kp_class_val_at(pdb, cls, &cv) && cv) kp_add_allow_at(pdb, dom, comp_type, cv, 0xffffffffu);
+/* class_datum: value(4), pad(4), comkey(8), comdatum(8), permissions.
+ * common_datum: value(4), pad(4), permissions. Both hold on 4.19..6.12. */
+#define KP_CD_COM_OFF 16u
+#define KP_CD_PERM_OFF 24u
+#define KP_COMMON_PERM_OFF 8u
+
+static int kp_perm_bit_at(void *sym, const char *name, u32 *bit)
+{
+    void *d = kp_sym_search(sym, name);
+    u32 v = 0;
+
+    if (!d || ((unsigned long)d >> 48) != 0xffffull) return -1;
+    if (kp_se_kread(&v, d, 4) || !v || v > 32u) return -2;
+    *bit = v - 1u;
+    return 0;
+}
+
+/* Resolve a permission set by name from the copy. Returns 0 only when every
+ * requested name was found, so a partial answer never masks a missing rule. */
+static int kp_perm_mask_copy(void *pdb, const char *cls, const char **names, u32 n, u32 *out)
+{
+    void *sym = (u8 *)pdb + L.symtab_off + KP_SE_SYM_CLASSES * L.symtab_stride;
+    void *cd, *com = 0;
+    u32 bits = 0, bit, i, found = 0;
+
+    if (!L.symtab_off || !L.symtab_stride || !n) return -1;
+    cd = kp_sym_search(sym, cls);
+    if (!cd || ((unsigned long)cd >> 48) != 0xffffull) return -2;
+
+    /* A name may live in the class table or in the common prefix; both store
+     * the final bit position in perm_datum, so lookup order does not matter. */
+    if (kp_se_kread(&com, (u8 *)cd + KP_CD_COM_OFF, 8) || ((unsigned long)com >> 48) != 0xffffull)
+        com = 0;
+    for (i = 0; i < n; i++) {
+        if (!kp_perm_bit_at((u8 *)cd + KP_CD_PERM_OFF, names[i], &bit)) {
+            bits |= 1u << bit;
+            found++;
+            continue;
+        }
+        if (com && !kp_perm_bit_at((u8 *)com + KP_COMMON_PERM_OFF, names[i], &bit)) {
+            bits |= 1u << bit;
+            found++;
+        }
+    }
+
+    if (found != n) return -3;
+    *out = bits;
+    return 0;
+}
+
+static void kp_stamp_add(void *pdb, u32 src, u32 tgt, const char *cls, u32 fallback,
+                         const char *p0, const char *p1, const char *p2, const char *p3, const char *p4)
+{
+    const char *names[5];
+    u32 cv = 0, bits = 0, n = 0, i;
+
+    if (!src || !tgt) return;
+    if (kp_class_val_at(pdb, cls, &cv) || !cv) return;
+
+    names[0] = p0; names[1] = p1; names[2] = p2; names[3] = p3; names[4] = p4;
+    for (i = 0; i < 5u && names[i]; i++) n++;
+
+    if (!n) {
+        kp_add_allow_at(pdb, src, tgt, cv, fallback);
+        return;
+    }
+    if (kp_perm_mask_copy(pdb, cls, names, n, &bits)) {
+        bits = fallback;
+        logkfw("selinux_hide: stamp %s mask fallback\n", cls);
+    } else if (bits != fallback) {
+        logkfw("selinux_hide: stamp %s bits=%x fallback=%x\n", cls, bits, fallback);
+    }
+    if (bits) kp_add_allow_at(pdb, src, tgt, cv, bits);
+}
+
+/* init -> su keeps the blanket grant: it is the caller of every bootstrap step
+ * and has no finer rule to copy. */
+static void kp_stamp_all_classes(void *pdb, u32 src, u32 tgt)
+{
+    u32 ncls = kp_sym_nprim(pdb, KP_SE_SYM_CLASSES);
+    u32 c;
+
+    if (ncls > 512u) ncls = 512u;
+    for (c = 1; c <= ncls; c++) kp_add_allow_at(pdb, src, tgt, c, 0xffffffffu);
 }
 
 static void kp_stamp_inbound(void *pdb, u32 comp_type)
 {
-    u32 dom = 0;
+    u32 search = (kver >= VERSION(5, 10, 0)) ? (1u << 28) : (1u << 23);
+    u32 dom = 0, t = 0;
 
-    /* Only the copy a working decision plane backs may carry the inbound
-     * grant; a degraded plane leaves live stock, so the copy stays stock too. */
     if (!selinux_decision_ready() || !comp_type) return;
     if (kp_type_val_at(pdb, "domain", &dom) || !dom) return;
 
-    kp_stamp_one_class(pdb, dom, comp_type, "process");
-    kp_stamp_one_class(pdb, dom, comp_type, "fd");
-    kp_stamp_one_class(pdb, dom, comp_type, "fifo_file");
-    kp_stamp_one_class(pdb, dom, comp_type, "unix_stream_socket");
-    kp_stamp_one_class(pdb, dom, comp_type, "memfd_file");
-    kp_stamp_one_class(pdb, dom, comp_type, "binder");
+    /* Any domain may hand su an fd, a fifo, a socket, a memfd or a binder
+     * object, and may reap its children. */
+    kp_stamp_add(pdb, dom, comp_type, "process", KP_P_SIGCHLD, "sigchld", 0, 0, 0, 0);
+    kp_stamp_add(pdb, dom, comp_type, "fd", KP_P_FD_USE, "use", 0, 0, 0, 0);
+    kp_stamp_add(pdb, dom, comp_type, "fifo_file",
+                 KP_P_READ | KP_P_WRITE | KP_P_OPEN | KP_P_GETATTR,
+                 "read", "write", "open", "getattr", 0);
+    kp_stamp_add(pdb, dom, comp_type, "unix_stream_socket",
+                 KP_P_READ | KP_P_WRITE | KP_P_CONNECTTO | KP_P_GETOPT | KP_P_GETATTR,
+                 "read", "write", "connectto", "getopt", "getattr");
+    kp_stamp_add(pdb, dom, comp_type, "memfd_file",
+                 KP_P_EXECUTE | KP_P_MAP | KP_P_READ | KP_P_WRITE | KP_P_GETATTR,
+                 "execute", "map", "read", "write", "getattr");
+    kp_stamp_add(pdb, dom, comp_type, "binder", 0xffffffffu, 0, 0, 0, 0, 0);
+
+    if (!kp_type_val_at(pdb, "init", &t) && t) kp_stamp_all_classes(pdb, t, comp_type);
+
+    /* suRights: servicemanager lists su's files and reads its label. */
+    t = 0;
+    if (!kp_type_val_at(pdb, "servicemanager", &t) && t) {
+        kp_stamp_add(pdb, t, comp_type, "dir", search | KP_P_READ, "search", "read", 0, 0, 0);
+        kp_stamp_add(pdb, t, comp_type, "file", KP_P_OPEN | KP_P_READ, "open", "read", 0, 0, 0);
+        kp_stamp_add(pdb, t, comp_type, "process", KP_P_GETATTR, "getattr", 0, 0, 0, 0);
+    }
+
+    /* allowLog */
+    t = 0;
+    if (!kp_type_val_at(pdb, "logd", &t) && t) {
+        kp_stamp_add(pdb, t, comp_type, "dir", search, "search", 0, 0, 0, 0);
+        kp_stamp_add(pdb, t, comp_type, "file", KP_P_OPEN | KP_P_READ | KP_P_GETATTR,
+                     "open", "read", "getattr", 0, 0);
+    }
+
+    /* bootctl */
+    t = 0;
+    if (!kp_type_val_at(pdb, "hwservicemanager", &t) && t) {
+        kp_stamp_add(pdb, t, comp_type, "dir", search, "search", 0, 0, 0, 0);
+        kp_stamp_add(pdb, t, comp_type, "file", KP_P_OPEN | KP_P_READ, "open", "read", 0, 0, 0);
+        kp_stamp_add(pdb, t, comp_type, "process", KP_P_GETATTR, "getattr", 0, 0, 0, 0);
+    }
+
+    /* system_server may only inspect and kill it. */
+    t = 0;
+    if (!kp_type_val_at(pdb, "system_server", &t) && t)
+        kp_stamp_add(pdb, t, comp_type, "process", KP_P_GETPGID | KP_P_SIGKILL,
+                     "getpgid", "sigkill", 0, 0, 0);
 }
 
 static void kp_set_permissive(void *pdb, u32 type)

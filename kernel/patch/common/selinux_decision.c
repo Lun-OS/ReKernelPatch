@@ -318,7 +318,6 @@ static int selinux_decision_avc_denied(void *a0, void *a1, void *a2, void *a3, v
     u32 ssid, tsid, requested;
     u16 tclass;
     u32 su_sid;
-    u32 comp_sid;
     struct av_decision *avd;
     bool state_shape = ((u64)(uintptr_t)a0) >= 0xffff000000000000ull;
     /* 6.13 added base_perm: still nine arguments with the decision pointer in
@@ -345,52 +344,44 @@ static int selinux_decision_avc_denied(void *a0, void *a1, void *a2, void *a3, v
     avd = (struct av_decision *)args[avd_off];
 
     su_sid = READ_ONCE(g_su_sid);
-    comp_sid = READ_ONCE(g_comp_sid);
-    if (!g_decision_degraded && (su_sid != SECSID_NULL || comp_sid != SECSID_NULL)) {
-        bool hit = (su_sid != SECSID_NULL && (ssid == su_sid || tsid == su_sid)) ||
-                   (comp_sid != SECSID_NULL && (ssid == comp_sid || tsid == comp_sid));
-        bool target_is_comp = (su_sid != SECSID_NULL && tsid == su_sid) ||
-                              (comp_sid != SECSID_NULL && tsid == comp_sid);
 
-        /* Everything not naming su/comp is the factory path: two integer
-         * compares and straight through, no copy access. */
-        if (!hit) {
-            /* Task-level closure: a trusted task carries the su sid even when
-             * the checked object does (a socket labelled by the caller). */
-            u32 cur = kp_current_cred_sid();
+    /* comp_sid is an alias of su_sid (on_policy_loaded writes both), so one id
+     * covers every check this hook needs. */
+    if (g_decision_degraded || su_sid == SECSID_NULL) goto passthrough;
 
-            if ((su_sid != SECSID_NULL && cur == su_sid) ||
-                (comp_sid != SECSID_NULL && cur == comp_sid))
-                goto flip;
-            goto passthrough;
-        }
+    /* The caller itself sits in su: privileged, nothing left to check. */
+    if (ssid == su_sid) goto flip;
 
-        /* set_security_override() checks current -> su with
-         * kernel_service/use_as_override before writing the sid; the caller
-         * is init/shell, so this check is not covered by the source rule. */
-        if (g_ksvc_cls && tclass == g_ksvc_cls && tsid == su_sid) goto flip;
-        if (ssid == su_sid || (comp_sid != SECSID_NULL && ssid == comp_sid)) goto flip;
+    /* set_security_override() checks current -> su with
+     * kernel_service/use_as_override before writing the sid; the caller is
+     * init/shell, so this check is not covered by the rule table. */
+    if (g_ksvc_cls && tclass == g_ksvc_cls && tsid == su_sid) goto flip;
 
-        if (target_is_comp) {
-            u32 mask = kp_ksu_rule_mask(ssid, tclass);
+    if (tsid == su_sid) {
+        /* Inbound: the target carries su. The KSU table is the whole policy on
+         * this path -- the absorbed copy is no longer consulted, so the cost
+         * is two compares plus one rule lookup. */
+        u32 mask = kp_ksu_rule_mask(ssid, tclass);
 
-            if (mask == 0xffffffffu) goto flip;
-            if (mask & requested) {
-                if (avd) {
-                    avd->allowed |= requested & mask;
-                    avd->auditdeny &= ~(requested & mask);
-                }
-                return 0;
+        if (mask == 0xffffffffu) goto flip;
+        if (mask & requested) {
+            u32 grant = requested & mask;
+
+            if (avd) {
+                avd->allowed |= grant;
+                avd->auditdeny &= ~grant;
             }
-
-            /* KSU's table does not cover this request; the absorbed copy may
-             * carry an ecosystem rule that does (module copy closure). */
-            if (selinux_sepolicy_copy_query_allow(ssid, tsid, tclass, requested)) goto flip;
-
-            /* Keep the su/comp target out of the audit record on a denial. */
-            if (avd) avd->auditdeny &= ~requested;
+            return 0;
         }
+
+        /* Keep the su target out of the audit record on a denial. */
+        if (avd) avd->auditdeny &= ~requested;
+        goto passthrough;
     }
+
+    /* Neither side names su. The kernel denial stands unless the calling task
+     * itself carries su (a check whose ssid is not the caller's cred). */
+    if (kp_current_cred_sid() == su_sid) goto flip;
 
 passthrough:
     return avc_denied_backup ? avc_denied_backup(a0, a1, a2, a3, a4, a5, a6, a7, a8) : -EACCES;
