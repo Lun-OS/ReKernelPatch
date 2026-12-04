@@ -90,6 +90,10 @@ static unsigned long sel_write_context_addr;
 static unsigned long sel_write_access_addr;
 static unsigned long sel_read_handle_status_addr;
 
+static unsigned long p_status_page_fn;
+static unsigned long p_page_address;
+static void *p_selinux_state;
+
 static sel_write_op_fn orig_context_write;
 static sel_write_op_fn orig_access_write;
 static sel_read_status_fn orig_sel_read_handle_status;
@@ -138,63 +142,79 @@ static void put_u32_le(unsigned char *dst, u32 value)
     dst[3] = (unsigned char)((value >> 24) & 0xff);
 }
 
-/* Read a selinuxfs value node. These nodes only implement .read; kernel_read()
- * still accepts that through 5.15, but __kernel_read() rejects it from 6.1
- * (fs/read_write.c:422) -- report -20 so the caller stops retrying. */
-static int kp_read_u32_node(const char *path, u32 *val)
+/* Read a fixed number of bytes from a selinuxfs node through kernel_read().
+ * These nodes only implement .read; kernel_read() still accepts that through
+ * 5.15, but __kernel_read() rejects it from 6.1 (fs/read_write.c:422). */
+static int kp_read_bytes_node(const char *path, void *buf, unsigned long len)
 {
     struct file *filp;
-    unsigned char buf[16];
     loff_t pos = 0;
-    long n, i;
-    u32 v = 0;
+    long n;
 
     if (!kfunc(filp_open) || !kfunc(kernel_read) || !kfunc(filp_close)) return -1;
-
     filp = kfunc(filp_open)(path, KP_O_RDONLY, 0);
     if (IS_ERR(filp)) return -2;
-
-    n = kfunc(kernel_read)(filp, buf, sizeof(buf) - 1, &pos);
+    n = kfunc(kernel_read)(filp, buf, len, &pos);
     kfunc(filp_close)(filp, 0);
-    if (n <= 0) return -3;
+    return n == (long)len ? 0 : -3;
+}
 
-    buf[n] = 0;
-    for (i = 0; i < n; i++) {
-        if (buf[i] < '0' || buf[i] > '9') break;
-        v = v * 10u + (u32)(buf[i] - '0');
+/* Write the frozen 20 bytes into the kernel's own status page. read() and
+ * mmap() both resolve to that page, so a freeze applied here keeps the two
+ * paths identical without touching struct file or vm_area_struct. */
+static int kp_status_page_freeze(void)
+{
+    void *page, *va;
+
+    if (!p_status_page_fn || !p_page_address) return -1;
+
+    if (kver >= VERSION(6, 6, 0)) {
+        page = ((void *(*)(void))p_status_page_fn)();
+    } else {
+        if (!p_selinux_state) return -2;
+        page = ((void *(*)(void *))p_status_page_fn)(p_selinux_state);
     }
-    if (!i) return -4;
-    *val = v;
+    if (!page) return -3;
+
+    va = ((void *(*)(const void *))p_page_address)(page);
+    if (!va) return -4;
+
+    lib_memcpy(va, g_status_bytes, KP_SELINUX_STATUS_SIZE);
     return 0;
 }
 
-/* Freeze the 20-byte struct selinux_kernel_status for uid >= 10000: version 1,
- * sequence 0 (boot completed), real enforcing, policyload 1, real
- * deny_unknown. A read failure disables the freeze instead of guessing. */
+/* Freeze the 20-byte struct selinux_kernel_status by taking the live page
+ * verbatim: version/sequence/enforcing/policyload/deny_unknown stay mutually
+ * consistent, which a synthesised tuple cannot guarantee. When the page cannot
+ * be reached the node stays stock instead of being half frozen. */
 static int kp_status_freeze(void)
 {
-    u32 enforcing = 0, deny_unknown = 0;
+    u32 v[5];
     int rc;
 
-    rc = kp_read_u32_node("/sys/fs/selinux/enforce", &enforcing);
-    if (rc || enforcing > 1u) {
-        logkfw("selinux_hide: status freeze off (enforce rc=%d val=%u)\n", rc, enforcing);
-        return rc == -3 ? -20 : -2;
-    }
-    rc = kp_read_u32_node("/sys/fs/selinux/deny_unknown", &deny_unknown);
+    rc = kp_read_bytes_node("/sys/fs/selinux/status", g_status_bytes, KP_SELINUX_STATUS_SIZE);
     if (rc) {
-        logkfw("selinux_hide: status freeze off (deny_unknown rc=%d)\n", rc);
-        return -3;
+        /* 6.1+ __kernel_read() rejects .read-only nodes: keep the node live. */
+        logkfw("selinux_hide: status freeze off (snapshot rc=%d)\n", rc);
+        return rc;
     }
 
-    lib_memset(g_status_bytes, 0, sizeof(g_status_bytes));
-    put_u32_le(g_status_bytes + 0, KP_SELINUX_KERNEL_STATUS_VERSION);
-    put_u32_le(g_status_bytes + 4, 0);
-    put_u32_le(g_status_bytes + 8, enforcing);
-    put_u32_le(g_status_bytes + 12, 1);
-    put_u32_le(g_status_bytes + 16, deny_unknown);
+    lib_memcpy(v, g_status_bytes, sizeof(v));
+    if (v[0] != KP_SELINUX_KERNEL_STATUS_VERSION || (v[1] & 1u) ||
+        v[2] > 1u || v[3] < 1u || v[4] > 1u) {
+        logkfw("selinux_hide: status snapshot rejected v=%u seq=%u enf=%u load=%u deny=%u\n",
+               v[0], v[1], v[2], v[3], v[4]);
+        return -4;
+    }
+
+    rc = kp_status_page_freeze();
+    if (rc) {
+        logkfw("selinux_hide: status page unreachable rc=%d, freeze skipped\n", rc);
+        return rc;
+    }
+
     g_status_ready = true;
-    logkfi("selinux_hide: status frozen (enforcing=%u deny_unknown=%u)\n", enforcing, deny_unknown);
+    logkfi("selinux_hide: status frozen from live page seq=%u load=%u\n", v[1], v[3]);
     return 0;
 }
 
@@ -343,6 +363,7 @@ static ssize_t my_sel_read_handle_status(struct file *filp, char __user *buffer,
     loff_t pos;
 
     if (g_status_ready && uid >= 10000) {
+        kp_status_page_freeze();
         pos = ppos ? *ppos : 0;
         if (pos < 0) return -EINVAL;
         if (!count || pos >= (loff_t)KP_SELINUX_STATUS_SIZE) return 0;
@@ -1199,6 +1220,12 @@ int selinux_hide_init(void)
     sel_write_context_addr = lookup_name_with_suffix("sel_write_context");
     sel_write_access_addr = lookup_name_with_suffix("sel_write_access");
     sel_read_handle_status_addr = lookup_name_with_suffix("sel_read_handle_status");
+    p_status_page_fn = lookup_name_with_suffix("selinux_kernel_status_page");
+    p_page_address = lookup_name_with_suffix("page_address");
+    p_selinux_state = (void *)lookup_name_with_suffix("selinux_state");
+    if (!p_status_page_fn || !p_page_address)
+        logkfw("selinux_hide: status page helpers unresolved (fn=%lx pa=%lx)\n",
+               p_status_page_fn, p_page_address);
 
     kp_nofault_read = (nofault_read_fn)lookup_name_with_suffix("copy_from_kernel_nofault");
     if (!kp_nofault_read) kp_nofault_read = (nofault_read_fn)lookup_name_with_suffix("probe_kernel_read");
