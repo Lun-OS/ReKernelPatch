@@ -161,8 +161,16 @@ static int kp_read_bytes_node(const char *path, void *buf, unsigned long len)
 
 /* Write the frozen 20 bytes into the kernel's own status page. read() and
  * mmap() both resolve to that page, so a freeze applied here keeps the two
- * paths identical without touching struct file or vm_area_struct. */
-static int kp_status_page_freeze(void)
+ * paths identical without touching struct file or vm_area_struct.
+ *
+ * selinux_kernel_status_page() allocates state->status_page once and never
+ * frees it (status.c), so the resolved VA is cached.  Without the cache every
+ * read takes status_lock and calls page_address twice; with it the read path
+ * is one memcpy.  The memcpy itself has to stay: a policy reload bumps
+ * policyload in that page through paths this module does not intercept. */
+static void *g_status_va;
+
+static int kp_status_page_resolve(void)
 {
     void *page, *va;
 
@@ -178,6 +186,22 @@ static int kp_status_page_freeze(void)
 
     va = ((void *(*)(const void *))p_page_address)(page);
     if (!va) return -4;
+
+    WRITE_ONCE(g_status_va, va);
+    return 0;
+}
+
+static int kp_status_page_freeze(void)
+{
+    void *va = READ_ONCE(g_status_va);
+    int rc;
+
+    if (!va) {
+        rc = kp_status_page_resolve();
+        if (rc) return rc;
+        va = READ_ONCE(g_status_va);
+        if (!va) return -4;
+    }
 
     lib_memcpy(va, g_status_bytes, KP_SELINUX_STATUS_SIZE);
     return 0;
@@ -243,18 +267,45 @@ static int kp_status_freeze(void)
  *
  * setprocattr ("current") and the status page are hooked further down. */
 
+/* current_uid() is an out-of-line call in utils.c.  The two hot gates below
+ * read the same two offsets inline: identical loads, no call/return. */
+static __always_inline uid_t kp_uid(void)
+{
+    struct cred *cred = *(struct cred **)((uintptr_t)current + task_struct_offset.cred_offset);
+
+    return *(uid_t *)((uintptr_t)cred + cred_offset.uid_offset);
+}
+
+static __attribute__((__noinline__)) ssize_t kp_write_context_priv(struct file *file, char *buf, size_t size);
+static __attribute__((__noinline__)) ssize_t kp_write_access_priv(struct file *file, char *buf, size_t size);
+
 /* Privileged (uid < 10000) queries are answered from the copy; app queries
- * keep the stock handler and its factory EACCES semantics. */
+ * keep the stock handler and its factory EACCES semantics.
+ *
+ * write_op[] is called indirectly from selinux_transaction_write() for every
+ * /context write, so the table slot is the entire interception point: no entry
+ * patch, no relocated prologue, no trampoline hop.  What is left on the app
+ * path is the uid test, so the parse/render half (768 bytes of scratch) lives
+ * in a noinline helper and this frame stays empty. */
 static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
-    uid_t uid = current_uid();
+    if (likely(kp_uid() >= 10000))
+        return orig_context_write(file, buf, size);
+
+    return kp_write_context_priv(file, buf, size);
+}
+
+static __attribute__((__noinline__)) ssize_t kp_write_context_priv(struct file *file, char *buf, size_t size)
+{
     char kbuf[512];
     char out[256];
     u8 cbuf[KP_SE_CTX_BUF];
     int n, r;
 
-    if (likely(uid >= 10000) || !selinux_sepolicy_backup_ready())
-        return orig_context_write(file, buf, size);
+    /* Kept out of the fast path on purpose: it is an out-of-line call, and a
+     * call is what would force a frame (and the argument spills that come with
+     * it) back into my_write_context(). */
+    if (!selinux_sepolicy_backup_ready()) return orig_context_write(file, buf, size);
 
     if (!size || size >= sizeof(kbuf)) return -EINVAL;
 
@@ -287,7 +338,14 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 
 static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 {
-    uid_t uid = current_uid();
+    if (likely(kp_uid() >= 10000))
+        return orig_access_write(file, buf, size);
+
+    return kp_write_access_priv(file, buf, size);
+}
+
+static __attribute__((__noinline__)) ssize_t kp_write_access_priv(struct file *file, char *buf, size_t size)
+{
     char scon[256], tcon[256], cls_str[256];
     u8 sctx[KP_SE_CTX_BUF], tctx[KP_SE_CTX_BUF];
     u32 av5[5];
@@ -296,8 +354,7 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
     const char *p;
     bool is_num;
 
-    if (likely(uid >= 10000) || !selinux_sepolicy_backup_ready())
-        return orig_access_write(file, buf, size);
+    if (!selinux_sepolicy_backup_ready()) return orig_access_write(file, buf, size);
 
     /* The copy can only answer when its AV engine resolved; otherwise hand the
      * check back to the kernel instead of returning a false deny (init and
@@ -359,10 +416,9 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
  * everyone else the live page, so libselinux status_open() keeps working. */
 static ssize_t my_sel_read_handle_status(struct file *filp, char __user *buffer, size_t count, loff_t *ppos)
 {
-    uid_t uid = current_uid();
     loff_t pos;
 
-    if (g_status_ready && uid >= 10000) {
+    if (g_status_ready && kp_uid() >= 10000) {
         kp_status_page_freeze();
         pos = ppos ? *ppos : 0;
         if (pos < 0) return -EINVAL;
@@ -421,12 +477,25 @@ static bool kp_slot_is_handler(uintptr_t slot)
     return kp_is_kernel_text(*(unsigned long *)slot);
 }
 
-static uintptr_t kp_found_write_op_slot(unsigned long write_op, unsigned long index, const char *name)
+/* The table index comes from enum sel_inos, which has been stable for a very
+ * long time but is still an assumption.  When the handler symbol is known, the
+ * slot is checked against it: a mismatch means the index does not name what we
+ * think it does, and installing there would silently unhook the real node. */
+static uintptr_t kp_found_write_op_slot(unsigned long write_op, unsigned long index, unsigned long expected,
+                                       const char *name)
 {
     sel_write_op_fn *w = (sel_write_op_fn *)write_op;
     if (!write_op || is_bad_address((void *)write_op) || !index) return 0;
     if (is_bad_address(&w[index]) || !kp_slot_is_handler((uintptr_t)&w[index])) return 0;
-    logkfw("selinux_hide: %s: write_op[%lu] is an unverified handler slot\n", name, index);
+    if (expected && (unsigned long)w[index] != expected) {
+        logkfw("selinux_hide: %s: write_op[%lu] holds %lx, not %lx; index assumption rejected\n", name, index,
+               (unsigned long)w[index], expected);
+        return 0;
+    }
+    /* This is the preferred interception point now, so the line is informational
+     * rather than a warning: the slot was validated as a kernel-text handler
+     * above, and kp_install_boot_fp_slot() reads it back after writing. */
+    logkfi("selinux_hide: %s: write_op[%lu] handler slot %llx\n", name, index, (unsigned long)&w[index]);
     return (uintptr_t)&w[index];
 }
 
@@ -802,7 +871,13 @@ int selinux_hide_boot_init(void)
 }
 
 /* Context/access gates are core: they answer privileged queries from the copy
- * for the lifetime of the kernel, like the /load and /policy gates. */
+ * for the lifetime of the kernel, like the /load and /policy gates.
+ *
+ * The write_op[] slot is preferred over an inline hook.  selinux_transaction_write()
+ * already calls through that table, so swapping the entry costs the same
+ * indirect branch the kernel took before: no entry rewrite, no relocated
+ * prologue, no trampoline, and nothing for a reader of .text to notice.  The
+ * inline hook stays as the fallback for kernels whose table is not resolvable. */
 static int selinux_hide_install_query_gates(void)
 {
     unsigned long write_op = lookup_name_with_suffix("write_op");
@@ -810,34 +885,36 @@ static int selinux_hide_install_query_gates(void)
     int have_context = 0;
     int have_access = 0;
 
-    if (sel_write_context_addr) {
+    slot = kp_found_write_op_slot(write_op, SEL_WRITE_OP_CONTEXT, sel_write_context_addr,
+                                  "sel_write_context");
+    if (slot && !kp_install_boot_fp_slot(slot, (void *)my_write_context, (void **)&orig_context_write,
+                                         "sel_write_context") &&
+        orig_context_write) {
+        have_context = 1;
+    } else if (sel_write_context_addr) {
         if (hook((void *)sel_write_context_addr, (void *)my_write_context, (void **)&orig_context_write) ==
                 HOOK_NO_ERR &&
             orig_context_write) {
             have_context = 1;
-            logkfi("selinux_hide: hooked sel_write_context @ %llx\n", sel_write_context_addr);
+            logkfw("selinux_hide: sel_write_context fell back to inline hook @ %llx\n",
+                   sel_write_context_addr);
         }
-    } else {
-        slot = kp_found_write_op_slot(write_op, SEL_WRITE_OP_CONTEXT, "sel_write_context");
-        if (slot && !kp_install_boot_fp_slot(slot, (void *)my_write_context, (void **)&orig_context_write,
-                                             "sel_write_context") &&
-            orig_context_write)
-            have_context = 1;
     }
 
-    if (sel_write_access_addr) {
+    slot = kp_found_write_op_slot(write_op, SEL_WRITE_OP_ACCESS, sel_write_access_addr,
+                                  "sel_write_access");
+    if (slot && !kp_install_boot_fp_slot(slot, (void *)my_write_access, (void **)&orig_access_write,
+                                         "sel_write_access") &&
+        orig_access_write) {
+        have_access = 1;
+    } else if (sel_write_access_addr) {
         if (hook((void *)sel_write_access_addr, (void *)my_write_access, (void **)&orig_access_write) ==
                 HOOK_NO_ERR &&
             orig_access_write) {
             have_access = 1;
-            logkfi("selinux_hide: hooked sel_write_access @ %llx\n", sel_write_access_addr);
+            logkfw("selinux_hide: sel_write_access fell back to inline hook @ %llx\n",
+                   sel_write_access_addr);
         }
-    } else {
-        slot = kp_found_write_op_slot(write_op, SEL_WRITE_OP_ACCESS, "sel_write_access");
-        if (slot && !kp_install_boot_fp_slot(slot, (void *)my_write_access, (void **)&orig_access_write,
-                                             "sel_write_access") &&
-            orig_access_write)
-            have_access = 1;
     }
 
     if (!have_context || !have_access)

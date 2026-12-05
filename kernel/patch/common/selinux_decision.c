@@ -68,7 +68,21 @@ static bool g_decision_degraded;
 #define KP_SHAPE_SAMPLES 4096u
 static u32 g_state_hits;
 static u32 g_plain_hits;
+static bool g_shape_decided;
 static u32 g_secctx_alias_n;
+
+/* Counted from the passthrough path so that the evidence exists before the
+ * self-test runs, but only until the count is decided: after that the cost is
+ * one flag read instead of three counter accesses per denial. */
+static __always_inline void kp_shape_note(void *a0)
+{
+    if (likely(READ_ONCE(g_shape_decided))) return;
+    if (((u64)(uintptr_t)a0) >= 0xffff000000000000ull)
+        g_state_hits++;
+    else
+        g_plain_hits++;
+    if (g_state_hits + g_plain_hits >= KP_SHAPE_SAMPLES) WRITE_ONCE(g_shape_decided, true);
+}
 
 /* Live decision-plane self-test (module se_decision.c:1884-1939). binder is
  * 57 in the hook/classmap order, not the policy order. */
@@ -262,9 +276,24 @@ static u32 kp_ksu_rule_mask(u32 ssid, u16 tclass)
  * wrote (the kernel has no BTF here, so cred_offset.security_offset is -1).
  */
 
-static u32 g_cred_sec_off;
 static u32 g_cred_sec_add;
 static unsigned long p_blob_sizes;
+
+/* The sid lookup is three dependent loads (task -> cred -> blob -> sid), and
+ * that chain is the floor: nothing can be cached between calls without a
+ * seqlock that costs more than the load it saves.  What is avoidable is the
+ * metadata around it.  The three offsets are resolved once, so they are packed
+ * into a single word -- one load yields a consistent (task offset, security
+ * offset, blob addend) triple, which also closes the window where a reader
+ * could pair a freshly published offset with a stale addend on a weakly
+ * ordered core.  Publishing them as separate words would need a barrier. */
+static u64 g_cred_sid_path;
+
+#define KP_CRED_PATH(cred_off, sec_off, add) \
+    (((u64)((u32)(cred_off) & 0xffffu) << 48) | ((u64)((u32)(sec_off) & 0xffffu) << 32) | (u64)(u32)(add))
+#define KP_CRED_PATH_CRED(p) ((u32)((p) >> 48))
+#define KP_CRED_PATH_SEC(p)  ((u32)(((p) >> 32) & 0xffffu))
+#define KP_CRED_PATH_ADD(p)  ((u32)(p))
 
 static u32 kp_locate_cred_sec(void *cred, u32 sid)
 {
@@ -294,23 +323,64 @@ static u32 kp_locate_cred_sec(void *cred, u32 sid)
     return 0;
 }
 
-static inline u32 kp_current_cred_sid(void)
+/* Always inlined: the passthrough path must not spill x0-x8 just to make this
+ * call, or the point of the thin wrapper is lost.  Every offset comes from the
+ * one packed word, so the guard costs a single load and the only chain left is
+ * task -> cred -> blob -> sid. */
+static __always_inline u32 kp_current_cred_sid(void)
 {
+    u64 path = READ_ONCE(g_cred_sid_path);
     struct cred *cred;
     void *blob;
 
-    if (!READ_ONCE(g_cred_sec_off) || task_struct_offset.cred_offset <= 0) return SECSID_NULL;
-    cred = *(struct cred **)((uintptr_t)current + task_struct_offset.cred_offset);
+    if (unlikely(!path)) return SECSID_NULL;
+    cred = *(struct cred **)((uintptr_t)current + KP_CRED_PATH_CRED(path));
     if (!cred) return SECSID_NULL;
-    blob = *(void **)((uintptr_t)cred + READ_ONCE(g_cred_sec_off));
+    blob = *(void **)((uintptr_t)cred + KP_CRED_PATH_SEC(path));
     if (!blob) return SECSID_NULL;
-    return ((u32 *)((uintptr_t)blob + READ_ONCE(g_cred_sec_add)))[1];
+    return ((u32 *)((uintptr_t)blob + KP_CRED_PATH_ADD(path)))[1];
 }
 
-/* ---- avc_denied triage ---- */
+/* ---- avc_denied triage ----
+ *
+ * This is installed as an inline hook, so every denial pays the entry
+ * trampoline whether or not it has anything to do with su.  Everything in
+ * front of that decision therefore stays minimal: no argument array, no shape
+ * branch, no spills -- three register compares plus the one cred read that the
+ * "ssid is not the caller's cred" case still needs.  Anything that can flip or
+ * partially grant a decision lives in kp_avc_denied_slow(). */
+static __attribute__((__noinline__)) int kp_avc_denied_slow(void *a0, void *a1, void *a2, void *a3, void *a4,
+                                                            void *a5, void *a6, void *a7, void *a8);
 
 static int selinux_decision_avc_denied(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6,
                                        void *a7, void *a8)
+{
+    u32 su_sid = READ_ONCE(g_su_sid);
+
+    kp_shape_note(a0);
+
+    /* su_sid is written once the boot policy resolves; until then, and after a
+     * failed self-test, the hook is a pure passthrough. */
+    if (unlikely(READ_ONCE(g_decision_degraded) || su_sid == SECSID_NULL)) goto passthrough;
+
+    /* Shape-independent prefilter.  state form: ssid=a1, tsid=a2; plain form:
+     * ssid=a0, tsid=a1.  The kernel_service/use_as_override case needs
+     * tsid==su as well, so these three compares cover it too.  A pointer whose
+     * low 32 bits happen to equal a sid only costs a slow-path visit, never a
+     * wrong allow.  The cred read is the one condition the sid registers cannot
+     * answer: a check whose ssid is an override rather than the caller's cred. */
+    if ((u32)(uint64_t)a0 != su_sid && (u32)(uint64_t)a1 != su_sid && (u32)(uint64_t)a2 != su_sid &&
+        kp_current_cred_sid() != su_sid)
+        goto passthrough;
+
+    return kp_avc_denied_slow(a0, a1, a2, a3, a4, a5, a6, a7, a8);
+
+passthrough:
+    return avc_denied_backup ? avc_denied_backup(a0, a1, a2, a3, a4, a5, a6, a7, a8) : -EACCES;
+}
+
+static __attribute__((__noinline__)) int kp_avc_denied_slow(void *a0, void *a1, void *a2, void *a3, void *a4,
+                                                            void *a5, void *a6, void *a7, void *a8)
 {
     void *args[9] = { a0, a1, a2, a3, a4, a5, a6, a7, a8 };
     u32 ssid_off;
@@ -330,11 +400,9 @@ static int selinux_decision_avc_denied(void *a0, void *a1, void *a2, void *a3, v
     if (state_shape) {
         ssid_off = 1;
         avd_off = 8;
-        if (g_state_hits + g_plain_hits < KP_SHAPE_SAMPLES) g_state_hits++;
     } else {
         ssid_off = 0;
         avd_off = base_perm_shape ? 8u : 7u;
-        if (g_state_hits + g_plain_hits < KP_SHAPE_SAMPLES) g_plain_hits++;
     }
 
     ssid = (u32)(uint64_t)args[ssid_off];
@@ -500,9 +568,16 @@ static void selinux_decision_rebuild_su_cred(u32 sid)
         logkfw("set su sid %u on cred failed\n", sid);
         return;
     }
-    if (!READ_ONCE(g_cred_sec_off)) {
-        g_cred_sec_off = kp_locate_cred_sec(cred, sid);
-        if (g_cred_sec_off) logkfi("cred security off=%u\n", g_cred_sec_off);
+    if (!READ_ONCE(g_cred_sid_path)) {
+        u32 sec_off = kp_locate_cred_sec(cred, sid);
+        u32 cred_off = (u32)task_struct_offset.cred_offset;
+
+        /* Without both offsets the lookup stays off and the triage keeps its
+         * ssid/tsid-only behaviour instead of reading a guessed address. */
+        if (sec_off && cred_off) {
+            WRITE_ONCE(g_cred_sid_path, KP_CRED_PATH(cred_off, sec_off, g_cred_sec_add));
+            logkfi("cred sid path: cred off=%u sec off=%u add=%u\n", cred_off, sec_off, g_cred_sec_add);
+        }
     }
 
     /* override_creds() takes its own reference, so a racing enter either gets
